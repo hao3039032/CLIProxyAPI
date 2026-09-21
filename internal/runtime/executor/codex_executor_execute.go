@@ -183,7 +183,8 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.SetBoolIfDifferentDoc(doc, "stream", true)
-	doc = ojson.NewDoc(helps.RepairCodexResponsesChainInput(doc.Bytes()))
+	body, chainParentRespID := helps.RepairCodexResponsesChainInputWithParent(doc.Bytes())
+	doc = ojson.NewDoc(body)
 	_ = doc.Delete("previous_response_id")
 	normalizeCodexHTTPOptionsDoc(doc, false)
 	useSIWC := codexUseSIWCForRequest(ctx, auth, opts.Headers)
@@ -353,7 +354,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		completedData := patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
 		if eventType == "response.completed" {
 			cacheCodexReasoningReplayFromCompleted(replayScope, completedData)
-			helps.RecordCodexResponsesChainSnapshot(upstreamBody, completedData)
+			helps.RecordCodexResponsesChainSnapshot(upstreamBody, completedData, chainParentRespID)
 		}
 
 		var param any

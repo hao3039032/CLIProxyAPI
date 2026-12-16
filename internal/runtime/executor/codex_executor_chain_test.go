@@ -268,6 +268,90 @@ func TestCodexExecutorChainRebuildKeepsPlatformOnlyInclude(t *testing.T) {
 	}
 }
 
+// A snapshot is keyed by resp id only, so the chain history it replays may have
+// been recorded while a different backend served the earlier turn. When the
+// current turn targets the ChatGPT Codex backend, the replayed nested
+// input_audio parts must be normalized to audio_url as well, and that must
+// happen before the HTTP option cleanup: the final upstream body carries the
+// rebuilt transcript without previous_response_id/generate/
+// prompt_cache_retention/safety_identifier and with the trimmed stream_options.
+func TestCodexExecutorChainReplayNormalizesInputAudioForTarget(t *testing.T) {
+	const snapshotUpstreamBody = `{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Transcribe."},{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"wav"}}]}]}`
+	const snapshotCompleted = `{"type":"response.completed","response":{"id":"resp_audio","object":"response","created_at":0,"status":"completed","background":false,"error":null,"output":[{"type":"message","id":"msg_audio","status":"completed","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}`
+	const turn2Request = `{"model":"gpt-5.4","previous_response_id":"resp_audio","generate":false,"prompt_cache_retention":"24h","safety_identifier":"caller","stream_options":{"include_usage":true,"reasoning_summary_delivery":"sequential_cutoff"},"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"thanks"}]}]}`
+
+	for _, mode := range []string{"execute", "stream"} {
+		t.Run(mode, func(t *testing.T) {
+			executor, apiKeyAuth, requests := newCodexChainScriptedFixture(t, []string{codexChainTurn2Completed})
+			// OAuth credentials target the ChatGPT Codex backend, where input_audio
+			// parts must use the audio_url data URL shape.
+			auth := codexOAuthTestAuth(apiKeyAuth.Attributes["base_url"])
+			helps.RecordCodexResponsesChainSnapshot([]byte(snapshotUpstreamBody), []byte(snapshotCompleted))
+
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+			req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: []byte(turn2Request)}
+			if mode == "stream" {
+				opts.Stream = true
+				result, err := executor.ExecuteStream(context.Background(), auth, req, opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatal(chunk.Err)
+					}
+				}
+			} else if _, err := executor.Execute(context.Background(), auth, req, opts); err != nil {
+				t.Fatal(err)
+			}
+
+			if len(*requests) != 1 {
+				t.Fatalf("upstream requests = %d, want 1", len(*requests))
+			}
+			body := (*requests)[0]
+			for _, field := range []string{"previous_response_id", "generate", "prompt_cache_retention", "safety_identifier"} {
+				if ojson.GetBytes(body, field).Exists() {
+					t.Fatalf("%s forwarded upstream: %s", field, body)
+				}
+			}
+			if mode == "stream" {
+				if got := ojson.GetBytes(body, "stream_options.reasoning_summary_delivery").String(); got != "sequential_cutoff" {
+					t.Fatalf("stream_options.reasoning_summary_delivery = %q, want sequential_cutoff: %s", got, body)
+				}
+				if ojson.GetBytes(body, "stream_options.include_usage").Exists() {
+					t.Fatalf("stream_options.include_usage forwarded upstream: %s", body)
+				}
+			} else if ojson.GetBytes(body, "stream_options").Exists() {
+				t.Fatalf("stream_options forwarded upstream in execute mode: %s", body)
+			}
+
+			items := ojson.GetBytes(body, "input").Array()
+			if len(items) != 3 {
+				t.Fatalf("input items = %d, want 3 (snapshot input, snapshot output, new item): %s", len(items), body)
+			}
+			if got := items[0].Get("content.0.text").String(); got != "Transcribe." {
+				t.Fatalf("items[0].content[0].text = %q, want Transcribe.: %s", got, body)
+			}
+			audioPart := items[0].Get("content.1")
+			if got := audioPart.Get("type").String(); got != "input_audio" {
+				t.Fatalf("items[0].content[1].type = %q, want input_audio: %s", got, body)
+			}
+			if got := audioPart.Get("audio_url").String(); got != "data:audio/wav;base64,UklGRg==" {
+				t.Fatalf("replayed audio part audio_url = %q, want data:audio/wav;base64,UklGRg==: %s", got, body)
+			}
+			if audioPart.Get("input_audio").Exists() || audioPart.Get("data").Exists() || audioPart.Get("format").Exists() {
+				t.Fatalf("replayed audio part kept nested input_audio fields: %s", audioPart.Raw)
+			}
+			if got := items[1].Get("content.0.text").String(); got != "done" {
+				t.Fatalf("items[1].content[0].text = %q, want snapshot assistant output: %s", got, body)
+			}
+			if got := items[2].Get("content.0.text").String(); got != "thanks" {
+				t.Fatalf("items[2].content[0].text = %q, want new item: %s", got, body)
+			}
+		})
+	}
+}
+
 func TestCodexExecutorExecuteChainCacheMissReturnsPreviousResponseNotFound(t *testing.T) {
 	executor, auth, requests := newCodexChainFixture(t)
 

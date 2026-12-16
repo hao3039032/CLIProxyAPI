@@ -208,7 +208,8 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
 		helps.PreserveCodexOpenAIResponsesIncludeDoc(doc, req.Payload, from)
 	}
-	if shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers) {
+	normalizeInputAudio := shouldNormalizeCodexInputAudioToDataURL(ctx, auth, baseURL, opts.Headers)
+	if normalizeInputAudio {
 		originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
 		helps.NormalizeCodexInputAudioDoc(doc)
 	}
@@ -233,6 +234,12 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 			err = codexResponsesChainMissingErr(ctx, req.Payload, chainMissingRespID)
 			return resp, err
 		}
+	}
+	// Chain history replayed from the snapshot store is keyed by resp id only and
+	// may have been recorded for another backend, so it must be normalized for the
+	// current target as well (idempotent: parts already carrying audio_url are skipped).
+	if normalizeInputAudio {
+		helps.NormalizeCodexInputAudioDoc(doc)
 	}
 	_ = doc.Delete("previous_response_id")
 	normalizeCodexHTTPOptionsDoc(doc, false)

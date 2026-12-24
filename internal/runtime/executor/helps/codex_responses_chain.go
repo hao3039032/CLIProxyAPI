@@ -3,6 +3,7 @@ package helps
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/klauspost/compress/zstd"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -40,17 +40,23 @@ const (
 	// snapshots; the global byte budget is the primary memory limiter.
 	CodexResponsesChainCacheMaxEntries = 1024
 
+	// CodexResponsesChainHotMaxBytes is the strict hot-tier admission cap,
+	// measured on the compressed record. Larger snapshots are written to disk
+	// only and are decompressed on every lookup instead of being promoted.
+	CodexResponsesChainHotMaxBytes = 512 << 10 // 512KiB
+
 	// CodexResponsesChainCacheMaxBytesPerEntry skips oversized conversations
 	// instead of trying to store a single huge transcript. Must exceed the
 	// largest accepted request: gateways in front of this proxy allow ~100MB
 	// single requests, and image-heavy transcripts embed multi-MB base64
-	// blocks per turn (observed ~10MB turn-1, ceiling ~100MB).
+	// blocks per turn (observed ~10MB turn-1, ceiling ~100MB). It is measured
+	// on the raw JSON items before compression.
 	CodexResponsesChainCacheMaxBytesPerEntry = 128 << 20 // 128MB
 
-	// CodexResponsesChainCacheMaxTotalBytes bounds the in-memory hot cache.
-	// The on-disk store is the authoritative tier; memory only accelerates
-	// lookups.
-	CodexResponsesChainCacheMaxTotalBytes = 512 << 20 // 512MB
+	// CodexResponsesChainCacheMaxTotalBytes bounds the in-memory hot cache in
+	// compressed bytes. The on-disk store is the authoritative tier; memory
+	// only accelerates lookups.
+	CodexResponsesChainCacheMaxTotalBytes = 128 << 20 // 128MB
 
 	// CodexResponsesChainDiskMaxTotalBytes bounds total on-disk snapshot
 	// bytes; the throttled sweep deletes the oldest files beyond it.
@@ -71,6 +77,10 @@ const (
 	// switch and is still readable and swept.
 	codexResponsesChainDiskExt       = ".json.zst"
 	codexResponsesChainDiskLegacyExt = ".json.gz"
+
+	// codexResponsesChainTempPattern names the temp files of in-progress
+	// snapshot writes; the resp id is not known when a streamed turn starts.
+	codexResponsesChainTempPattern = "snapshot.*.tmp"
 )
 
 // codexResponsesChainNow is injectable so TTL behaviour is testable without
@@ -94,25 +104,49 @@ func SetCodexResponsesChainDirForTest(dir string) (restore func()) {
 
 var codexResponsesChainLastSweep time.Time
 
+// codexResponsesChainEncoderPoolSize bounds the pooled zstd encoders; the
+// pool is a non-blocking channel so a steady set survives GC (unlike
+// sync.Pool) and no request ever waits for an encoder.
+const codexResponsesChainEncoderPoolSize = 4
+
 var (
-	codexResponsesChainZstdEncoder *zstd.Encoder
 	codexResponsesChainZstdDecoder *zstd.Decoder
+	// codexResponsesChainEncoders reuses a few encoders across snapshot writes.
+	codexResponsesChainEncoders = make(chan *zstd.Encoder, codexResponsesChainEncoderPoolSize)
 )
 
 func init() {
-	if encoder, errEncoder := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest)); errEncoder == nil {
-		codexResponsesChainZstdEncoder = encoder
-	}
 	if decoder, errDecoder := zstd.NewReader(nil); errDecoder == nil {
 		codexResponsesChainZstdDecoder = decoder
 	}
 }
 
+// codexResponsesChainAcquireEncoder takes a pooled encoder or creates one.
+func codexResponsesChainAcquireEncoder() (*zstd.Encoder, error) {
+	select {
+	case encoder := <-codexResponsesChainEncoders:
+		return encoder, nil
+	default:
+		return zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(128<<10), zstd.WithLowerEncoderMem(true))
+	}
+}
+
+// codexResponsesChainReleaseEncoder parks an encoder; a full pool drops it.
+func codexResponsesChainReleaseEncoder(encoder *zstd.Encoder) {
+	encoder.Reset(nil)
+	select {
+	case codexResponsesChainEncoders <- encoder:
+	default:
+	}
+}
+
+// codexResponsesChainEntry is a hot-tier snapshot: the compressed record in
+// the on-disk format, so the hot tier never retains a request or response
+// buffer and its budget is accounted in compressed bytes.
 type codexResponsesChainEntry struct {
-	inputItems  [][]byte
-	outputItems [][]byte
-	bytes       int
-	lastSeen    time.Time
+	data     []byte
+	bytes    int
+	lastSeen time.Time
 }
 
 var (
@@ -121,14 +155,66 @@ var (
 	codexResponsesChainTotalBytes int
 )
 
-// codexResponsesChainDiskRecord is the decoded on-disk snapshot. Files store
-// {"input":[...],"output":[...],"recorded_at":N} with the items embedded as
-// raw JSON; files written by earlier builds hold base64 strings per item and
-// are still decoded.
+// codexResponsesChainDiskRecord is the decoded snapshot. The decoded frames
+// hold {"input":[...],"output":[...],"recorded_at":N} with the items embedded
+// as raw JSON; files written by earlier builds hold base64 strings per item
+// and are still decoded. Input and Output are views into the decoded payload.
 type codexResponsesChainDiskRecord struct {
 	Input      [][]byte
 	Output     [][]byte
 	RecordedAt int64
+}
+
+// codexResponsesChainItems is a JSON array of snapshot items as zero-copy
+// views of the buffer they were parsed from; rawBytes is their total size.
+type codexResponsesChainItems struct {
+	views    [][]byte
+	rawBytes int
+}
+
+// codexResponsesChainItemsOf returns the items of the array at path in body
+// as views of body, and whether body has such an array.
+func codexResponsesChainItemsOf(body []byte, path string) (codexResponsesChainItems, bool) {
+	result := ojson.GetBytesNoCopy(body, path)
+	if !result.Exists() || !result.IsArray() {
+		return codexResponsesChainItems{}, false
+	}
+	parsed := result.Array()
+	items := codexResponsesChainItems{views: make([][]byte, 0, len(parsed))}
+	for _, item := range parsed {
+		view := codexResponsesChainItemView(body, item)
+		if len(view) == 0 {
+			continue
+		}
+		items.views = append(items.views, view)
+		items.rawBytes += len(view)
+	}
+	return items, true
+}
+
+// codexResponsesChainItemView returns item.Raw as a view of body (Result.Index
+// is the item offset in body), or a copy when the offset does not line up.
+func codexResponsesChainItemView(body []byte, item ojson.Result) []byte {
+	if item.Index > 0 && item.Index+len(item.Raw) <= len(body) {
+		view := body[item.Index : item.Index+len(item.Raw)]
+		if string(view) == item.Raw {
+			return view
+		}
+	}
+	return []byte(item.Raw)
+}
+
+// codexResponsesChainRecordable reports whether a snapshot made of the input
+// (item count and raw bytes) and the output items is kept at all.
+func codexResponsesChainRecordable(inputItems, inputRawBytes int, output codexResponsesChainItems) bool {
+	if inputItems == 0 && len(output.views) == 0 {
+		return false
+	}
+	if rawBytes := inputRawBytes + output.rawBytes; rawBytes > CodexResponsesChainCacheMaxBytesPerEntry {
+		log.Infof("codex responses chain: skip recording entry with rawBytes=%d over per-entry cap %d", rawBytes, CodexResponsesChainCacheMaxBytesPerEntry)
+		return false
+	}
+	return true
 }
 
 // RecordCodexResponsesChainSnapshot stores the conversation snapshot of a
@@ -136,88 +222,259 @@ type codexResponsesChainDiskRecord struct {
 // previous_response_id can be rebuilt into a full stateless transcript.
 // upstreamBody is the request body the upstream accepted; completedData is the
 // native response.completed payload carrying response.id and response.output.
+// Both are read through zero-copy views and neither is retained.
 // A non-empty replacesRespID (the snapshot consumed while repairing this
 // request) is folded away in memory; its disk file is removed only once the
 // successor is durably recorded, so a failed disk write never orphans the
 // parent's last persistent copy.
 func RecordCodexResponsesChainSnapshot(upstreamBody, completedData []byte, replacesRespID ...string) {
-	// Clone: the no-copy gjson result aliases completedData's backing buffer,
-	// and a map key must not pin the whole response body in memory.
-	respID := strings.Clone(strings.TrimSpace(util.GetGJSONBytesNoCopy(completedData, "response.id").String()))
-	if respID == "" || len(upstreamBody) == 0 || len(completedData) == 0 {
-		return
+	var parent string
+	if len(replacesRespID) != 0 {
+		parent = replacesRespID[0]
 	}
-	output := util.GetGJSONBytesNoCopy(completedData, "response.output")
-	if !output.Exists() || !output.IsArray() {
-		return
-	}
-	input := util.GetGJSONBytesNoCopy(upstreamBody, "input")
-	if !input.Exists() || !input.IsArray() {
-		return
-	}
-	inputItems := codexResponsesChainItemsFromResult(input)
-	outputItems := codexResponsesChainItemsFromResult(output)
-	if len(inputItems) == 0 && len(outputItems) == 0 {
-		return
-	}
-	entryBytes := 0
-	for _, item := range inputItems {
-		entryBytes += len(item)
-	}
-	for _, item := range outputItems {
-		entryBytes += len(item)
-	}
-	if entryBytes > CodexResponsesChainCacheMaxBytesPerEntry {
-		log.Infof("codex responses chain: skip recording resp=%s entryBytes=%d over per-entry cap %d", respID, entryBytes, CodexResponsesChainCacheMaxBytesPerEntry)
-		return
-	}
+	PrepareCodexResponsesChainSnapshotInput(upstreamBody, parent).Complete(completedData)
+}
 
+// CodexResponsesChainPending is the input half of a streamed turn's snapshot.
+// It is prepared once the upstream accepted the request so the request body
+// can be released before the response is consumed, and finished with the
+// output once the response completes. Exactly one of Complete or Abort must
+// run; both are no-ops on nil and idempotent.
+type CodexResponsesChainPending struct {
+	writer         *codexResponsesChainSnapshotWriter
+	replacesRespID string
+}
+
+// PrepareCodexResponsesChainSnapshotInput compresses the input items of the
+// final upstream body into a temp snapshot file and the hot-tier collector.
+// The body is read through zero-copy views and not retained. It returns nil
+// when the body has no input array or it exceeds the per-entry cap.
+func PrepareCodexResponsesChainSnapshotInput(upstreamBody []byte, replacesRespID string) *CodexResponsesChainPending {
+	input, okInput := codexResponsesChainItemsOf(upstreamBody, "input")
+	if !okInput || input.rawBytes > CodexResponsesChainCacheMaxBytesPerEntry {
+		return nil
+	}
+	writer := startCodexResponsesChainSnapshotWriter(input)
+	if writer == nil {
+		return nil
+	}
+	return &CodexResponsesChainPending{writer: writer, replacesRespID: strings.Clone(strings.TrimSpace(replacesRespID))}
+}
+
+// Complete records the finished turn from the native response.completed
+// payload (response.id and response.output); the payload is consumed
+// synchronously and not retained.
+func (p *CodexResponsesChainPending) Complete(completedData []byte) {
+	if p == nil || p.writer == nil {
+		return
+	}
+	writer := p.writer
+	p.writer = nil
+	respID := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(completedData, "response.id").String()))
+	output, okOutput := codexResponsesChainItemsOf(completedData, "response.output")
+	if respID == "" || !okOutput || !codexResponsesChainRecordable(writer.inputItems, writer.rawBytes, output) {
+		writer.abort()
+		return
+	}
+	parent := p.replacesRespID
+	if parent == respID {
+		parent = ""
+	}
+	finishCodexResponsesChainSnapshot(writer, respID, output, parent)
+}
+
+// Abort discards the pending snapshot of a turn that failed, was cancelled or
+// never completed, removing its temp file.
+func (p *CodexResponsesChainPending) Abort() {
+	if p != nil && p.writer != nil {
+		p.writer.abort()
+		p.writer = nil
+	}
+}
+
+// The writer holds only compressed bytes and bookkeeping between frames.
+type codexResponsesChainSnapshotWriter struct {
+	file            *os.File
+	path            string
+	hot             []byte
+	diskErr         error
+	inputItems      int
+	outputItems     int
+	rawBytes        int
+	compressedBytes int
+}
+
+// startCodexResponsesChainSnapshotWriter writes the input part. A temp file is
+// used when the disk accepts one; otherwise the snapshot still compresses
+// into memory so a small record survives the disk failure.
+func startCodexResponsesChainSnapshotWriter(input codexResponsesChainItems) *codexResponsesChainSnapshotWriter {
+	writer := &codexResponsesChainSnapshotWriter{}
+	writer.file, writer.diskErr = createCodexResponsesChainTempFile()
+	if writer.file != nil {
+		writer.path = writer.file.Name()
+	}
+	if errInput := writer.writeInput(input); errInput != nil {
+		writer.abort()
+		log.Warnf("codex responses chain: snapshot input dropped: %v", errInput)
+		return nil
+	}
+	return writer
+}
+
+// finishCodexResponsesChainSnapshot appends the output part, seals the record
+// and publishes it to both tiers.
+func finishCodexResponsesChainSnapshot(writer *codexResponsesChainSnapshotWriter, respID string, output codexResponsesChainItems, foldedParent string) {
 	now := codexResponsesChainNow()
-	diskWriteOK := writeCodexResponsesChainDisk(respID, inputItems, outputItems, now)
+	if errOutput := writer.writeOutput(output, now.Unix()); errOutput != nil {
+		writer.abort()
+		log.Warnf("codex responses chain: snapshot resp=%s dropped: %v", respID, errOutput)
+		return
+	}
+	compressed, diskWriteOK := writer.seal(respID)
+	inMemory := storeCodexResponsesChainSnapshot(respID, compressed, diskWriteOK, foldedParent, now)
+	if !diskWriteOK && inMemory {
+		log.Warnf("codex responses chain: snapshot resp=%s kept in memory only: %v", respID, writer.diskErr)
+	}
+	if inMemory || diskWriteOK {
+		log.Infof("codex responses chain: recorded snapshot resp=%s inputItems=%d outputItems=%d rawBytes=%d compressedBytes=%d memory=%t disk=%t folds=%s", respID, writer.inputItems, writer.outputItems, writer.rawBytes, writer.compressedBytes, inMemory, diskWriteOK, foldedParent)
+		return
+	}
+	log.Warnf("codex responses chain: snapshot resp=%s not persisted: compressedBytes=%d over hot cap %d and disk write failed: %v", respID, writer.compressedBytes, CodexResponsesChainHotMaxBytes, writer.diskErr)
+}
 
-	foldedParent := ""
-	if len(replacesRespID) > 0 {
-		foldedParent = strings.Clone(strings.TrimSpace(replacesRespID[0]))
-		if foldedParent == respID {
-			foldedParent = ""
-		}
-	}
+// Each part is an independent zstd frame, so a long stream never pins an
+// encoder. The decoded frames concatenate to the original JSON record.
+func (w *codexResponsesChainSnapshotWriter) writeInput(items codexResponsesChainItems) error {
+	w.inputItems = len(items.views)
+	w.rawBytes = items.rawBytes
+	return w.writeFrame(`{"input":[`, items.views, `]`)
+}
 
-	codexResponsesChainMu.Lock()
-	defer codexResponsesChainMu.Unlock()
-	sweepCodexResponsesChainLocked(now)
-	if existing, ok := codexResponsesChainEntries[respID]; ok {
-		codexResponsesChainTotalBytes -= existing.bytes
+func (w *codexResponsesChainSnapshotWriter) writeOutput(items codexResponsesChainItems, recordedAt int64) error {
+	w.outputItems = len(items.views)
+	w.rawBytes += items.rawBytes
+	return w.writeFrame(`,"output":[`, items.views, `],"recorded_at":`+strconv.FormatInt(recordedAt, 10)+`}`)
+}
+
+func (w *codexResponsesChainSnapshotWriter) writeFrame(prefix string, items [][]byte, suffix string) error {
+	encoder, err := codexResponsesChainAcquireEncoder()
+	if err != nil {
+		return err
 	}
-	codexResponsesChainEntries[respID] = &codexResponsesChainEntry{
-		inputItems:  inputItems,
-		outputItems: outputItems,
-		bytes:       entryBytes,
-		lastSeen:    now,
+	encoder.Reset(w)
+	err = codexResponsesChainWriteItems(encoder, prefix, items, suffix)
+	errClose := encoder.Close()
+	codexResponsesChainReleaseEncoder(encoder)
+	if err != nil {
+		return err
 	}
-	codexResponsesChainTotalBytes += entryBytes
-	if foldedParent != "" {
-		if parent, ok := codexResponsesChainEntries[foldedParent]; ok {
-			codexResponsesChainTotalBytes -= parent.bytes
-			delete(codexResponsesChainEntries, foldedParent)
+	return errClose
+}
+
+func codexResponsesChainWriteItems(dst io.Writer, prefix string, items [][]byte, suffix string) error {
+	if _, errWrite := io.WriteString(dst, prefix); errWrite != nil {
+		return errWrite
+	}
+	for i, item := range items {
+		if i > 0 {
+			if _, errWrite := io.WriteString(dst, ","); errWrite != nil {
+				return errWrite
+			}
 		}
-		// Fold the parent's disk copy only after the successor survived on disk;
-		// otherwise the parent would lose its only durable copy and the chain
-		// would break for good once the successor leaves memory.
-		if diskWriteOK {
-			deleteCodexResponsesChainDisk(foldedParent)
+		if _, errWrite := dst.Write(item); errWrite != nil {
+			return errWrite
 		}
 	}
-	if foldedParent != "" {
-		log.Infof("codex responses chain: recorded snapshot resp=%s inputItems=%d outputItems=%d bytes=%d folds=%s", respID, len(inputItems), len(outputItems), entryBytes, foldedParent)
-	} else {
-		log.Infof("codex responses chain: recorded snapshot resp=%s inputItems=%d outputItems=%d bytes=%d", respID, len(inputItems), len(outputItems), entryBytes)
-	}
-	for len(codexResponsesChainEntries) > CodexResponsesChainCacheMaxEntries || codexResponsesChainTotalBytes > CodexResponsesChainCacheMaxTotalBytes {
-		if !evictOldestCodexResponsesChainLocked() {
-			break
+	_, errWrite := io.WriteString(dst, suffix)
+	return errWrite
+}
+
+// Write receives compressed bytes. Disk failure must not interrupt encoding
+// since the entire record may still fit in memory. Grow the hot copy only as
+// needed: a long-running text stream should not reserve the full 512 KiB.
+func (w *codexResponsesChainSnapshotWriter) Write(p []byte) (int, error) {
+	if w.file != nil {
+		if _, errWrite := w.file.Write(p); errWrite != nil {
+			w.diskErr = errWrite
+			w.abort()
 		}
 	}
+	w.compressedBytes += len(p)
+	if w.compressedBytes > CodexResponsesChainHotMaxBytes {
+		w.hot = nil
+		return len(p), nil
+	}
+	if w.compressedBytes > cap(w.hot) {
+		size := min(CodexResponsesChainHotMaxBytes, max(w.compressedBytes, 2*cap(w.hot)))
+		w.hot = append(make([]byte, 0, size), w.hot...)
+	}
+	w.hot = append(w.hot, p...)
+	return len(p), nil
+}
+
+// Publish only after both frames and the file close have succeeded.
+func (w *codexResponsesChainSnapshotWriter) seal(respID string) ([]byte, bool) {
+	if w.file == nil {
+		return w.hot, false
+	}
+	defer codexResponsesChainUntrackTemp(w.path)
+	w.diskErr = w.file.Close()
+	w.file = nil
+	if w.diskErr == nil {
+		if !codexResponsesChainSafeFileName(respID) {
+			w.diskErr = errors.New("unsafe snapshot file name")
+		} else {
+			w.diskErr = os.Rename(w.path, filepath.Join(codexResponsesChainDir, respID+codexResponsesChainDiskExt))
+		}
+	}
+	if w.diskErr != nil {
+		_ = os.Remove(w.path)
+	}
+	return w.hot, w.diskErr == nil
+}
+
+func (w *codexResponsesChainSnapshotWriter) abort() {
+	if w.file != nil {
+		_ = w.file.Close()
+		_ = os.Remove(w.path)
+		w.file = nil
+		codexResponsesChainUntrackTemp(w.path)
+	}
+}
+
+// codexResponsesChainActiveTemps holds the temp files of in-flight snapshot
+// writers: a long stream keeps its input frame on disk until the response
+// completes, and the disk sweep must not reap that file. Temp files left by a
+// crash are not tracked and are therefore reclaimed.
+var (
+	codexResponsesChainTempMu      sync.Mutex
+	codexResponsesChainActiveTemps = make(map[string]struct{})
+)
+
+func createCodexResponsesChainTempFile() (*os.File, error) {
+	if errMkdir := os.MkdirAll(codexResponsesChainDir, 0o700); errMkdir != nil {
+		return nil, errMkdir
+	}
+	// Unique temp name: concurrent writers must not share a .tmp path or they
+	// interleave bytes before the rename. CreateTemp creates the file with
+	// 0o600 permissions.
+	file, errTemp := os.CreateTemp(codexResponsesChainDir, codexResponsesChainTempPattern)
+	if errTemp != nil {
+		return nil, errTemp
+	}
+	codexResponsesChainTempMu.Lock()
+	codexResponsesChainActiveTemps[file.Name()] = struct{}{}
+	codexResponsesChainTempMu.Unlock()
+	return file, nil
+}
+
+func codexResponsesChainUntrackTemp(path string) {
+	if path == "" {
+		return
+	}
+	codexResponsesChainTempMu.Lock()
+	delete(codexResponsesChainActiveTemps, path)
+	codexResponsesChainTempMu.Unlock()
 }
 
 // RepairCodexResponsesChainInput rebuilds the full conversation input for an
@@ -259,7 +516,8 @@ func RepairCodexResponsesChainInputWithResult(body []byte) (updated []byte, pare
 // the caller's doc so executors keep a single doc across mutation stages and
 // serialize only once at the final exit. It returns the resp id whose snapshot
 // was consumed (empty when the doc was left unchanged) and the resp id of a
-// missing snapshot.
+// missing snapshot. Both ids are owned copies: the no-copy result aliases the
+// doc, and streaming callers keep the parent id after the request body is gone.
 func RepairCodexResponsesChainInputDoc(doc *ojson.Doc) (parentRespID, missingRespID string) {
 	if doc == nil {
 		return "", ""
@@ -268,11 +526,12 @@ func RepairCodexResponsesChainInputDoc(doc *ojson.Doc) (parentRespID, missingRes
 	if previous.Type != ojson.String {
 		return "", ""
 	}
-	respID := strings.TrimSpace(previous.String())
+	// The id may become a promoted cache key or outlive this request in a stream.
+	respID := strings.Clone(strings.TrimSpace(previous.String()))
 	if respID == "" {
 		return "", ""
 	}
-	entry, ok := lookupCodexResponsesChainEntry(respID)
+	record, ok := lookupCodexResponsesChainEntry(respID)
 	if !ok {
 		log.Infof("codex responses chain: cache miss for previous_response_id=%s", respID)
 		return "", respID
@@ -282,12 +541,12 @@ func RepairCodexResponsesChainInputDoc(doc *ojson.Doc) (parentRespID, missingRes
 		return "", ""
 	}
 	items := input.Array()
-	if codexResponsesChainInputAlreadyReplayed(entry.outputItems, items) {
+	if codexResponsesChainInputAlreadyReplayed(record.Output, items) {
 		return "", ""
 	}
-	rebuilt := make([][]byte, 0, len(entry.inputItems)+len(entry.outputItems)+len(items))
-	rebuilt = append(rebuilt, entry.inputItems...)
-	rebuilt = append(rebuilt, entry.outputItems...)
+	rebuilt := make([][]byte, 0, len(record.Input)+len(record.Output)+len(items))
+	rebuilt = append(rebuilt, record.Input...)
+	rebuilt = append(rebuilt, record.Output...)
 	for _, item := range items {
 		if len(item.Raw) == 0 {
 			continue
@@ -301,7 +560,7 @@ func RepairCodexResponsesChainInputDoc(doc *ojson.Doc) (parentRespID, missingRes
 	if errSet := doc.SetRawBytes("input", codexResponsesChainJoinItems(rebuilt)); errSet != nil {
 		return "", ""
 	}
-	log.Infof("codex responses chain: rebuilt input for previous_response_id=%s cachedInput=%d cachedOutput=%d newItems=%d rebuilt=%d", respID, len(entry.inputItems), len(entry.outputItems), len(items), len(rebuilt))
+	log.Infof("codex responses chain: rebuilt input for previous_response_id=%s cachedInput=%d cachedOutput=%d newItems=%d rebuilt=%d", respID, len(record.Input), len(record.Output), len(items), len(rebuilt))
 	return respID, ""
 }
 
@@ -337,84 +596,96 @@ func ClearCodexResponsesChainCache() {
 	}
 }
 
-func lookupCodexResponsesChainEntry(respID string) (codexResponsesChainEntry, bool) {
+// lookupCodexResponsesChainEntry returns the snapshot for respID from the hot
+// tier, decoding its compressed record, or from the disk store, promoting a
+// record that fits the hot admission cap.
+func lookupCodexResponsesChainEntry(respID string) (codexResponsesChainDiskRecord, bool) {
 	now := codexResponsesChainNow()
 	codexResponsesChainMu.Lock()
 	entry, ok := codexResponsesChainEntries[respID]
-	if ok && entry != nil && now.Sub(entry.lastSeen) <= CodexResponsesChainCacheTTL {
+	if ok && now.Sub(entry.lastSeen) <= CodexResponsesChainCacheTTL {
 		entry.lastSeen = now
+		compressed := entry.data
 		codexResponsesChainMu.Unlock()
-		return codexResponsesChainEntry{
-			inputItems:  cloneCodexResponsesChainItems(entry.inputItems),
-			outputItems: cloneCodexResponsesChainItems(entry.outputItems),
-		}, true
+		if record, okDecode := decodeCodexResponsesChainSnapshot(compressed); okDecode {
+			return record, true
+		}
+		// Never expected: drop the unreadable record in favour of the disk copy.
+		log.Warnf("codex responses chain: dropping unreadable hot snapshot resp=%s", respID)
+		codexResponsesChainMu.Lock()
+		if current, okCurrent := codexResponsesChainEntries[respID]; okCurrent && current == entry {
+			codexResponsesChainTotalBytes -= entry.bytes
+			delete(codexResponsesChainEntries, respID)
+		}
+		codexResponsesChainMu.Unlock()
+	} else {
+		if ok {
+			codexResponsesChainTotalBytes -= entry.bytes
+			delete(codexResponsesChainEntries, respID)
+		}
+		codexResponsesChainMu.Unlock()
 	}
-	if ok {
-		codexResponsesChainTotalBytes -= entry.bytes
-		delete(codexResponsesChainEntries, respID)
-	}
-	codexResponsesChainMu.Unlock()
 
 	// Memory miss: fall back to the on-disk store and promote it.
-	if record, ok := readCodexResponsesChainDisk(respID, now); ok {
-		entryBytes := 0
-		for _, item := range record.Input {
-			entryBytes += len(item)
-		}
-		for _, item := range record.Output {
-			entryBytes += len(item)
-		}
-		promoteCodexResponsesChainEntry(respID, record.Input, record.Output, entryBytes, now)
-		log.Infof("codex responses chain: disk hit for previous_response_id=%s", respID)
-		return codexResponsesChainEntry{
-			inputItems:  cloneCodexResponsesChainItems(record.Input),
-			outputItems: cloneCodexResponsesChainItems(record.Output),
-		}, true
+	record, compressed, ok := readCodexResponsesChainDisk(respID, now)
+	if !ok {
+		return codexResponsesChainDiskRecord{}, false
 	}
-	return codexResponsesChainEntry{}, false
+	log.Infof("codex responses chain: disk hit for previous_response_id=%s", respID)
+	if len(compressed) <= CodexResponsesChainHotMaxBytes {
+		codexResponsesChainMu.Lock()
+		// A newer hot entry may have been published during the disk read.
+		if codexResponsesChainEntries[respID] == nil {
+			putCodexResponsesChainHotLocked(respID, compressed, now)
+			evictCodexResponsesChainLocked()
+		}
+		codexResponsesChainMu.Unlock()
+	}
+	return record, true
 }
 
-func promoteCodexResponsesChainEntry(respID string, inputItems, outputItems [][]byte, entryBytes int, now time.Time) {
-	if entryBytes > CodexResponsesChainCacheMaxBytesPerEntry {
-		return
-	}
+// storeCodexResponsesChainSnapshot publishes a finished record: the hot tier
+// when its compressed bytes were retained, the fold of the replaced parent
+// and the eviction pass. It reports whether the record ended up in memory.
+// The parent's memory copy is folded only once the successor exists in some
+// tier, and its disk copy only once the successor is on disk, so a successor
+// that was persisted nowhere never orphans the chain.
+func storeCodexResponsesChainSnapshot(respID string, compressed []byte, diskWriteOK bool, foldedParent string, now time.Time) bool {
 	codexResponsesChainMu.Lock()
 	defer codexResponsesChainMu.Unlock()
+	sweepCodexResponsesChainLocked(now)
+	putCodexResponsesChainHotLocked(respID, compressed, now)
+	evictCodexResponsesChainLocked()
+	_, inMemory := codexResponsesChainEntries[respID]
+	if foldedParent != "" {
+		if inMemory || diskWriteOK {
+			if parent, ok := codexResponsesChainEntries[foldedParent]; ok {
+				codexResponsesChainTotalBytes -= parent.bytes
+				delete(codexResponsesChainEntries, foldedParent)
+			}
+		}
+		if diskWriteOK {
+			deleteCodexResponsesChainDisk(foldedParent)
+		}
+	}
+	return inMemory
+}
+
+// putCodexResponsesChainHotLocked replaces any previous record of respID with
+// the compressed record when it fits the strict admission cap, and with
+// nothing otherwise, so a stale smaller record never outlives a larger
+// successor. Callers hold codexResponsesChainMu.
+func putCodexResponsesChainHotLocked(respID string, compressed []byte, now time.Time) {
 	if existing, ok := codexResponsesChainEntries[respID]; ok {
 		codexResponsesChainTotalBytes -= existing.bytes
+		delete(codexResponsesChainEntries, respID)
 	}
-	codexResponsesChainEntries[respID] = &codexResponsesChainEntry{
-		inputItems:  inputItems,
-		outputItems: outputItems,
-		bytes:       entryBytes,
-		lastSeen:    now,
+	if len(compressed) == 0 || len(compressed) > CodexResponsesChainHotMaxBytes {
+		return
 	}
-	codexResponsesChainTotalBytes += entryBytes
-	for len(codexResponsesChainEntries) > CodexResponsesChainCacheMaxEntries || codexResponsesChainTotalBytes > CodexResponsesChainCacheMaxTotalBytes {
-		if !evictOldestCodexResponsesChainLocked() {
-			break
-		}
-	}
-}
-
-func codexResponsesChainItemsFromResult(result ojson.Result) [][]byte {
-	items := result.Array()
-	out := make([][]byte, 0, len(items))
-	for _, item := range items {
-		if len(item.Raw) == 0 {
-			continue
-		}
-		out = append(out, []byte(item.Raw))
-	}
-	return out
-}
-
-func cloneCodexResponsesChainItems(items [][]byte) [][]byte {
-	cloned := make([][]byte, 0, len(items))
-	for _, item := range items {
-		cloned = append(cloned, append([]byte(nil), item...))
-	}
-	return cloned
+	// Account for retained capacity, including spare space after growth.
+	codexResponsesChainEntries[respID] = &codexResponsesChainEntry{data: compressed, bytes: cap(compressed), lastSeen: now}
+	codexResponsesChainTotalBytes += cap(compressed)
 }
 
 func codexResponsesChainJoinItems(items [][]byte) []byte {
@@ -446,65 +717,10 @@ func codexResponsesChainSafeFileName(respID string) bool {
 	return !strings.Contains(respID, "..")
 }
 
-// writeCodexResponsesChainDisk persists a snapshot atomically (tmp file plus
-// rename) and reports whether the record is durably on disk. Callers use the
-// result to decide whether older chain links may be folded away on disk.
-func writeCodexResponsesChainDisk(respID string, inputItems, outputItems [][]byte, now time.Time) bool {
-	if !codexResponsesChainSafeFileName(respID) {
-		return false
-	}
-	if errMkdir := os.MkdirAll(codexResponsesChainDir, 0o700); errMkdir != nil {
-		return false
-	}
-	payload := encodeCodexResponsesChainDiskRecord(inputItems, outputItems, now.Unix())
-	var compressed []byte
-	if codexResponsesChainZstdEncoder != nil {
-		compressed = codexResponsesChainZstdEncoder.EncodeAll(payload, nil)
-	} else {
-		compressed = codexResponsesChainGzipCompress(payload)
-	}
-	path := filepath.Join(codexResponsesChainDir, respID+codexResponsesChainDiskExt)
-	// Unique temp name: concurrent writers of the same resp id must not share
-	// a fixed .tmp path or they interleave bytes before the rename. CreateTemp
-	// creates the file with 0o600 permissions.
-	tmpFile, errTmp := os.CreateTemp(codexResponsesChainDir, respID+".*.tmp")
-	if errTmp != nil {
-		return false
-	}
-	tmpPath := tmpFile.Name()
-	if _, errWrite := tmpFile.Write(compressed); errWrite != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return false
-	}
-	if errClose := tmpFile.Close(); errClose != nil {
-		_ = os.Remove(tmpPath)
-		return false
-	}
-	if errRename := os.Rename(tmpPath, path); errRename != nil {
-		_ = os.Remove(tmpPath)
-		return false
-	}
-	return true
-}
-
-func codexResponsesChainGzipCompress(payload []byte) []byte {
-	var buf bytes.Buffer
-	gzipWriter, errWriter := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if errWriter != nil {
-		return nil
-	}
-	if _, errWrite := gzipWriter.Write(payload); errWrite != nil {
-		return nil
-	}
-	if errClose := gzipWriter.Close(); errClose != nil {
-		return nil
-	}
-	return buf.Bytes()
-}
-
 // codexResponsesChainDecompress accepts both zstd and gzip payloads so files
 // written before the zstd switch remain readable until their TTL expires.
+// A zstd payload may hold several concatenated frames (a streamed turn writes
+// its input and output as two frames); DecodeAll handles them all.
 func codexResponsesChainDecompress(raw []byte) ([]byte, bool) {
 	if len(raw) >= 4 && raw[0] == 0x28 && raw[1] == 0xB5 && raw[2] == 0x2F && raw[3] == 0xFD {
 		if codexResponsesChainZstdDecoder == nil {
@@ -528,9 +744,22 @@ func codexResponsesChainDecompress(raw []byte) ([]byte, bool) {
 	return decoded, true
 }
 
-func readCodexResponsesChainDisk(respID string, now time.Time) (codexResponsesChainDiskRecord, bool) {
-	if !codexResponsesChainSafeFileName(respID) {
+// decodeCodexResponsesChainSnapshot decodes a compressed record (hot-tier data
+// or the bytes of a snapshot file).
+func decodeCodexResponsesChainSnapshot(compressed []byte) (codexResponsesChainDiskRecord, bool) {
+	payload, okDecompress := codexResponsesChainDecompress(compressed)
+	if !okDecompress {
 		return codexResponsesChainDiskRecord{}, false
+	}
+	return decodeCodexResponsesChainDiskRecord(payload)
+}
+
+// readCodexResponsesChainDisk reads the snapshot file of respID and returns
+// its record together with the file bytes (the compressed record a disk hit
+// promotes into the hot tier). Unreadable, empty and expired files are removed.
+func readCodexResponsesChainDisk(respID string, now time.Time) (codexResponsesChainDiskRecord, []byte, bool) {
+	if !codexResponsesChainSafeFileName(respID) {
+		return codexResponsesChainDiskRecord{}, nil, false
 	}
 	path := filepath.Join(codexResponsesChainDir, respID+codexResponsesChainDiskExt)
 	if _, errStat := os.Stat(path); errStat != nil {
@@ -539,50 +768,32 @@ func readCodexResponsesChainDisk(respID string, now time.Time) (codexResponsesCh
 	remove := func() { _ = os.Remove(path) }
 	raw, errRead := os.ReadFile(path)
 	if errRead != nil {
-		return codexResponsesChainDiskRecord{}, false
+		return codexResponsesChainDiskRecord{}, nil, false
 	}
-	payload, okDecompress := codexResponsesChainDecompress(raw)
-	if !okDecompress {
-		remove()
-		return codexResponsesChainDiskRecord{}, false
-	}
-	record, okDecode := decodeCodexResponsesChainDiskRecord(payload)
+	record, okDecode := decodeCodexResponsesChainSnapshot(raw)
 	if !okDecode {
 		remove()
-		return codexResponsesChainDiskRecord{}, false
+		return codexResponsesChainDiskRecord{}, nil, false
 	}
 	if len(record.Input) == 0 && len(record.Output) == 0 {
 		remove()
-		return codexResponsesChainDiskRecord{}, false
+		return codexResponsesChainDiskRecord{}, nil, false
 	}
 	if now.Sub(time.Unix(record.RecordedAt, 0)) > CodexResponsesChainDiskTTL {
 		remove()
-		return codexResponsesChainDiskRecord{}, false
+		return codexResponsesChainDiskRecord{}, nil, false
 	}
-	return record, true
+	return record, raw, true
 }
 
-// encodeCodexResponsesChainDiskRecord embeds the items as raw JSON; they are
-// already valid JSON values, and avoiding a per-item base64 layer keeps both
-// the encode cost and the compressed size down.
-func encodeCodexResponsesChainDiskRecord(inputItems, outputItems [][]byte, recordedAt int64) []byte {
-	var buf bytes.Buffer
-	buf.WriteString(`{"input":`)
-	buf.Write(codexResponsesChainJoinItems(inputItems))
-	buf.WriteString(`,"output":`)
-	buf.Write(codexResponsesChainJoinItems(outputItems))
-	buf.WriteString(`,"recorded_at":`)
-	buf.WriteString(strconv.FormatInt(recordedAt, 10))
-	buf.WriteByte('}')
-	return buf.Bytes()
-}
-
+// decodeCodexResponsesChainDiskRecord decodes the JSON record; the items are
+// returned as views of payload.
 func decodeCodexResponsesChainDiskRecord(payload []byte) (codexResponsesChainDiskRecord, bool) {
 	if !ojson.ValidBytes(payload) {
 		return codexResponsesChainDiskRecord{}, false
 	}
-	input, okInput := decodeCodexResponsesChainDiskItems(ojson.GetBytesNoCopy(payload, "input"))
-	output, okOutput := decodeCodexResponsesChainDiskItems(ojson.GetBytesNoCopy(payload, "output"))
+	input, okInput := decodeCodexResponsesChainDiskItems(payload, ojson.GetBytesNoCopy(payload, "input"))
+	output, okOutput := decodeCodexResponsesChainDiskItems(payload, ojson.GetBytesNoCopy(payload, "output"))
 	if !okInput || !okOutput {
 		return codexResponsesChainDiskRecord{}, false
 	}
@@ -593,7 +804,7 @@ func decodeCodexResponsesChainDiskRecord(payload []byte) (codexResponsesChainDis
 	}, true
 }
 
-func decodeCodexResponsesChainDiskItems(result ojson.Result) ([][]byte, bool) {
+func decodeCodexResponsesChainDiskItems(payload []byte, result ojson.Result) ([][]byte, bool) {
 	if !result.Exists() || result.Type == ojson.Null {
 		return nil, true
 	}
@@ -612,10 +823,9 @@ func decodeCodexResponsesChainDiskItems(result ojson.Result) ([][]byte, bool) {
 			out = append(out, decoded)
 			continue
 		}
-		if len(item.Raw) == 0 {
-			continue
+		if view := codexResponsesChainItemView(payload, item); len(view) > 0 {
+			out = append(out, view)
 		}
-		out = append(out, []byte(item.Raw))
 	}
 	return out, true
 }
@@ -655,6 +865,12 @@ func sweepCodexResponsesChainDisk(now time.Time) {
 	if errList != nil {
 		return
 	}
+	codexResponsesChainTempMu.Lock()
+	activeTemps := make(map[string]struct{}, len(codexResponsesChainActiveTemps))
+	for path := range codexResponsesChainActiveTemps {
+		activeTemps[path] = struct{}{}
+	}
+	codexResponsesChainTempMu.Unlock()
 	type diskCandidate struct {
 		name    string
 		modTime time.Time
@@ -665,8 +881,12 @@ func sweepCodexResponsesChainDisk(now time.Time) {
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasSuffix(name, ".tmp") {
-			// Orphaned temp file from a crashed write; only reap stale ones so
-			// an in-flight concurrent write is never pulled from under its rename.
+			// Temp file of a snapshot write. An in-flight writer (tracked as
+			// active, however long its stream runs) keeps it; a stale one is an
+			// orphan left by a crashed write and is reaped.
+			if _, isActive := activeTemps[filepath.Join(codexResponsesChainDir, name)]; isActive {
+				continue
+			}
 			if info, errInfo := entry.Info(); errInfo == nil && now.Sub(info.ModTime()) > codexResponsesChainPurgeInterval {
 				_ = os.Remove(filepath.Join(codexResponsesChainDir, name))
 			}
@@ -791,4 +1011,15 @@ func evictOldestCodexResponsesChainLocked() bool {
 	codexResponsesChainTotalBytes -= codexResponsesChainEntries[oldestID].bytes
 	delete(codexResponsesChainEntries, oldestID)
 	return true
+}
+
+// evictCodexResponsesChainLocked drops least-recently-used entries until the
+// entry count and the compressed-byte budget are met. Callers hold
+// codexResponsesChainMu.
+func evictCodexResponsesChainLocked() {
+	for len(codexResponsesChainEntries) > CodexResponsesChainCacheMaxEntries || codexResponsesChainTotalBytes > CodexResponsesChainCacheMaxTotalBytes {
+		if !evictOldestCodexResponsesChainLocked() {
+			return
+		}
+	}
 }

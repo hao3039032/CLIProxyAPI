@@ -2,6 +2,7 @@ package helps
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -231,6 +232,21 @@ func TestRepairCodexResponsesChainResultReportsMissingSnapshot(t *testing.T) {
 	if bytes.Equal(updated, hitBody) {
 		t.Fatalf("expected rebuild on hit")
 	}
+}
+
+func codexResponsesChainGzipCompress(payload []byte) []byte {
+	var buf bytes.Buffer
+	gzipWriter, errWriter := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if errWriter != nil {
+		return nil
+	}
+	if _, errWrite := gzipWriter.Write(payload); errWrite != nil {
+		return nil
+	}
+	if errClose := gzipWriter.Close(); errClose != nil {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 func TestCodexResponsesChainReadsLegacyGzipFiles(t *testing.T) {
@@ -541,7 +557,7 @@ func TestCodexResponsesChainConcurrentSameRespIDDiskWrites(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 20; i++ {
 				outputItems := [][]byte{[]byte(fmt.Sprintf(`{"type":"message","id":"msg_w%d","content":[{"type":"output_text","text":"variant %d"}]}`, worker, worker))}
-				if !writeCodexResponsesChainDisk("resp_shared", inputItems, outputItems, now) {
+				if !writeCodexResponsesChainDiskForTest(t, "resp_shared", inputItems, outputItems, now) {
 					t.Errorf("worker %d: disk write failed", worker)
 					return
 				}
@@ -550,7 +566,7 @@ func TestCodexResponsesChainConcurrentSameRespIDDiskWrites(t *testing.T) {
 	}
 	wg.Wait()
 
-	record, ok := readCodexResponsesChainDisk("resp_shared", now)
+	record, _, ok := readCodexResponsesChainDisk("resp_shared", now)
 	if !ok {
 		t.Fatalf("snapshot unreadable after concurrent same-id writes")
 	}
@@ -585,6 +601,33 @@ func TestCodexResponsesChainConcurrentSameRespIDDiskWrites(t *testing.T) {
 	if snapshots != 1 {
 		t.Fatalf("snapshot files = %d, want exactly 1", snapshots)
 	}
+}
+
+// codexResponsesChainItemsOfItems wraps already-materialized items as the view
+// list the snapshot writer consumes.
+func codexResponsesChainItemsOfItems(items [][]byte) codexResponsesChainItems {
+	wrapped := codexResponsesChainItems{views: items}
+	for _, item := range items {
+		wrapped.rawBytes += len(item)
+	}
+	return wrapped
+}
+
+// writeCodexResponsesChainDiskForTest streams a full snapshot (input frame, then
+// output frame) to disk the way a completed turn does, without publishing it
+// to the hot tier.
+func writeCodexResponsesChainDiskForTest(t *testing.T, respID string, inputItems, outputItems [][]byte, now time.Time) bool {
+	t.Helper()
+	writer := startCodexResponsesChainSnapshotWriter(codexResponsesChainItemsOfItems(inputItems))
+	if writer == nil {
+		return false
+	}
+	if errOutput := writer.writeOutput(codexResponsesChainItemsOfItems(outputItems), now.Unix()); errOutput != nil {
+		writer.abort()
+		return false
+	}
+	_, diskWriteOK := writer.seal(respID)
+	return diskWriteOK
 }
 
 func TestCodexResponsesChainConcurrentRecordAndRepair(t *testing.T) {

@@ -251,6 +251,16 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, data, e.modelLevelCooling())
 		return nil, err
 	}
+	// The chain snapshot input is compressed from the final upstream body here,
+	// so the body and its aliases can be released before the stream is consumed.
+	// The local preparation time must not spend the bootstrap time budget, which
+	// is measured with a clock the bootstrap tests sequence: shift the start
+	// instead of consulting that clock again.
+	chainPrepStart := time.Now()
+	chainSnapshot := helps.PrepareCodexResponsesChainSnapshotInput(upstreamBody, chainParentRespID)
+	if buffering {
+		bootstrapStart = bootstrapStart.Add(time.Since(chainPrepStart))
+	}
 
 	bufferedFrames := 0
 	bufferedBytes := 0
@@ -333,7 +343,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	// identical to the unbuffered path instead of silently turning into a credential failover.
 	var bootstrapTerminalErr error
 
+	// Every early return after the upstream accepted the request closes the body
+	// through this func, which also discards the pending chain snapshot.
 	closeBootstrapBody := func() {
+		chainSnapshot.Abort()
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
@@ -433,7 +446,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 					if eventType == "response.completed" || eventType == "response.done" {
 						cacheCodexReasoningReplayFromCompleted(replayScope, data)
-						recordCodexResponsesChainFromStream(upstreamBody, data, chainParentRespID, preserveNativeOutput, outputItemsByIndex, outputItemsFallback)
+						chainSnapshot.Complete(codexResponsesChainCompletedOutput(data, preserveNativeOutput, outputItemsByIndex, outputItemsFallback))
 					}
 					translatedLine = append([]byte("data: "), data...)
 				}
@@ -555,6 +568,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	responseBody := httpResp.Body
 	go func() {
 		defer close(out)
+		// A stream that ends without a completed response (cancelled, failed,
+		// incomplete) leaves no snapshot behind.
+		defer chainSnapshot.Abort()
 		defer func() {
 			if errClose := responseBody.Close(); errClose != nil {
 				log.Errorf("codex executor: close response body error: %v", errClose)
@@ -623,7 +639,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					}
 					if eventType == "response.completed" || eventType == "response.done" {
 						cacheCodexReasoningReplayFromCompleted(replayScope, data)
-						recordCodexResponsesChainFromStream(upstreamBody, data, chainParentRespID, preserveNativeOutput, outputItemsByIndex, outputItemsFallback)
+						chainSnapshot.Complete(codexResponsesChainCompletedOutput(data, preserveNativeOutput, outputItemsByIndex, outputItemsFallback))
 					}
 					translatedLine = append([]byte("data: "), data...)
 				}
@@ -675,14 +691,14 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
-// recordCodexResponsesChainFromStream records the chain snapshot of a completed
-// streamed response. Native Codex clients receive the completion unpatched, but
-// the snapshot always needs the full output collected from
-// response.output_item.done, or the next incremental turn would replay the
+// codexResponsesChainCompletedOutput returns the completed response whose
+// output is recorded in the chain snapshot. Native Codex clients receive the
+// completion unpatched, but the snapshot always needs the full output collected
+// from response.output_item.done, or the next incremental turn would replay the
 // history without the assistant's tool calls.
-func recordCodexResponsesChainFromStream(upstreamBody, data []byte, parentRespID string, preserveNativeOutput bool, outputItemsByIndex map[int64][]byte, outputItemsFallback [][]byte) {
+func codexResponsesChainCompletedOutput(data []byte, preserveNativeOutput bool, outputItemsByIndex map[int64][]byte, outputItemsFallback [][]byte) []byte {
 	if preserveNativeOutput {
-		data = patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
+		return patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
 	}
-	helps.RecordCodexResponsesChainSnapshot(upstreamBody, data, parentRespID)
+	return data
 }

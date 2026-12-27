@@ -272,7 +272,6 @@ func PrepareCodexResponsesChainSnapshotInputDoc(doc *ojson.Doc, replacesRespID s
 		return nil
 	}
 	var writer *codexResponsesChainSnapshotWriter
-	var tooLarge bool
 	errScan := withDocScanner(doc, func(s *docJSONScanner) error {
 		first, errFirst := s.skipSpace()
 		if errFirst != nil || first != '{' {
@@ -285,28 +284,21 @@ func PrepareCodexResponsesChainSnapshotInputDoc(doc *ojson.Doc, replacesRespID s
 			if valFirst != '[' {
 				return true, nil
 			}
-			w, errInput := newCodexResponsesChainSnapshotWriterFromInput(s, valFirst)
-			if errInput != nil {
-				if errors.Is(errInput, errCodexResponsesChainInputTooLarge) {
-					tooLarge = true
-					return true, nil
-				}
-				return true, errInput
-			}
-			writer = w
-			return true, nil
+			var errInput error
+			writer, errInput = newCodexResponsesChainSnapshotWriterFromInput(s, CodexResponsesChainCacheMaxBytesPerEntry)
+			return true, errInput
 		})
 	})
 	if errScan != nil {
 		if writer != nil {
 			writer.abort()
 		}
-		if !errors.Is(errScan, errCodexResponsesChainInputTooLarge) && !errors.Is(errScan, errDocScanInvalid) {
+		if !errors.Is(errScan, errDocScanValueTooLarge) && !errors.Is(errScan, errDocScanInvalid) {
 			log.Warnf("codex responses chain: snapshot input scan failed: %v", errScan)
 		}
 		return nil
 	}
-	if writer == nil || tooLarge {
+	if writer == nil {
 		return nil
 	}
 	return &CodexResponsesChainPending{writer: writer, replacesRespID: strings.Clone(strings.TrimSpace(replacesRespID))}
@@ -372,8 +364,6 @@ func startCodexResponsesChainSnapshotWriter(input codexResponsesChainItems) *cod
 	return writer
 }
 
-var errCodexResponsesChainInputTooLarge = errors.New("codex responses chain input exceeds cap")
-
 func newCodexResponsesChainSnapshotWriter() *codexResponsesChainSnapshotWriter {
 	writer := &codexResponsesChainSnapshotWriter{}
 	writer.file, writer.diskErr = createCodexResponsesChainTempFile()
@@ -386,16 +376,16 @@ func newCodexResponsesChainSnapshotWriter() *codexResponsesChainSnapshotWriter {
 // newCodexResponsesChainSnapshotWriterFromInput streams the input array from
 // the JSON scanner into the first compressed frame without materializing the
 // request body or its items.
-func newCodexResponsesChainSnapshotWriterFromInput(s *docJSONScanner, valFirst byte) (*codexResponsesChainSnapshotWriter, error) {
+func newCodexResponsesChainSnapshotWriterFromInput(s *docJSONScanner, maxBytes int64) (*codexResponsesChainSnapshotWriter, error) {
 	writer := newCodexResponsesChainSnapshotWriter()
-	if errInput := writer.writeInputStreaming(s, valFirst); errInput != nil {
+	if errInput := writer.writeInputStreaming(s, maxBytes); errInput != nil {
 		writer.abort()
 		return nil, errInput
 	}
 	return writer, nil
 }
 
-func (w *codexResponsesChainSnapshotWriter) writeInputStreaming(s *docJSONScanner, valFirst byte) error {
+func (w *codexResponsesChainSnapshotWriter) writeInputStreaming(s *docJSONScanner, maxBytes int64) error {
 	encoder, errEncoder := codexResponsesChainAcquireEncoder()
 	if errEncoder != nil {
 		return errEncoder
@@ -417,19 +407,13 @@ func (w *codexResponsesChainSnapshotWriter) writeInputStreaming(s *docJSONScanne
 						break
 					}
 				}
-				n, errCopy := s.copyValue(elemFirst, dst)
+				n, errCopy := s.copyValue(elemFirst, dst, maxBytes-rawBytes)
 				if errCopy != nil {
 					writeErr = errCopy
 					break
 				}
-				if n > 0 {
-					inputItems++
-					rawBytes += n
-					if rawBytes > CodexResponsesChainCacheMaxBytesPerEntry {
-						writeErr = errCodexResponsesChainInputTooLarge
-						break
-					}
-				}
+				inputItems++
+				rawBytes += n
 				sep, errSpace := s.skipSpace()
 				if errSpace != nil {
 					writeErr = errSpace

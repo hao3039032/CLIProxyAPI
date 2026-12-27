@@ -15,7 +15,10 @@ const (
 	docScannerMaxSmallString = 64 << 10
 )
 
-var errDocScanInvalid = errors.New("invalid json")
+var (
+	errDocScanInvalid       = errors.New("invalid json")
+	errDocScanValueTooLarge = errors.New("json value exceeds byte limit")
+)
 
 type docJSONScanner struct {
 	br *bufio.Reader
@@ -165,11 +168,14 @@ func (s *docJSONScanner) skipValue(first byte) error {
 // copyStringBody copies the remainder of a JSON string whose opening '"' has
 // already been consumed, including the closing '"'. Large strings are streamed
 // in buffer-sized chunks without materializing a contiguous copy.
-func (s *docJSONScanner) copyStringBody(dst *bufio.Writer) (int64, error) {
+func (s *docJSONScanner) copyStringBody(dst *bufio.Writer, maxBytes int64) (int64, error) {
 	var total int64
 	bsParity := 0
 	for {
 		chunk, errSlice := s.br.ReadSlice('"')
+		if int64(len(chunk)) > maxBytes-total {
+			return total, errDocScanValueTooLarge
+		}
 		if errSlice == nil {
 			bs := 0
 			for i := len(chunk) - 2; i >= 0 && chunk[i] == '\\'; i-- {
@@ -210,13 +216,17 @@ func (s *docJSONScanner) copyStringBody(dst *bufio.Writer) (int64, error) {
 
 // copyValue copies one complete JSON value whose first byte has already been
 // consumed from the scanner into dst, returning the raw byte count written.
-func (s *docJSONScanner) copyValue(first byte, dst *bufio.Writer) (int64, error) {
+// Stop before writing more than maxBytes, even within a single large string.
+func (s *docJSONScanner) copyValue(first byte, dst *bufio.Writer, maxBytes int64) (int64, error) {
+	if maxBytes < 1 {
+		return 0, errDocScanValueTooLarge
+	}
 	if errWrite := dst.WriteByte(first); errWrite != nil {
 		return 0, errWrite
 	}
 	switch first {
 	case '"':
-		n, errCopy := s.copyStringBody(dst)
+		n, errCopy := s.copyStringBody(dst, maxBytes-1)
 		return 1 + n, errCopy
 	case '{', '[':
 		total := int64(1)
@@ -226,23 +236,20 @@ func (s *docJSONScanner) copyValue(first byte, dst *bufio.Writer) (int64, error)
 			if errRead != nil {
 				return total, errRead
 			}
-			if b == '"' {
-				if errWrite := dst.WriteByte(b); errWrite != nil {
-					return total, errWrite
-				}
-				total++
-				n, errCopy := s.copyStringBody(dst)
-				total += n
-				if errCopy != nil {
-					return total, errCopy
-				}
-				continue
+			if total >= maxBytes {
+				return total, errDocScanValueTooLarge
 			}
 			if errWrite := dst.WriteByte(b); errWrite != nil {
 				return total, errWrite
 			}
 			total++
 			switch b {
+			case '"':
+				n, errCopy := s.copyStringBody(dst, maxBytes-total)
+				total += n
+				if errCopy != nil {
+					return total, errCopy
+				}
 			case '{', '[':
 				depth++
 			case '}', ']':
@@ -265,6 +272,9 @@ func (s *docJSONScanner) copyValue(first byte, dst *bufio.Writer) (int64, error)
 					return total, errUnread
 				}
 				return total, nil
+			}
+			if total >= maxBytes {
+				return total, errDocScanValueTooLarge
 			}
 			if errWrite := dst.WriteByte(b); errWrite != nil {
 				return total, errWrite

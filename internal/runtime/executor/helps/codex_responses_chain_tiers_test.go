@@ -2,6 +2,7 @@ package helps
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -116,7 +117,7 @@ func TestCodexResponsesChainHotTierHoldsCompressedRecord(t *testing.T) {
 func TestCodexResponsesChainHighEntropySnapshotStaysDiskOnly(t *testing.T) {
 	dir := resetCodexResponsesChainForTest(t)
 	upstreamBody := codexResponsesChainHighEntropyBody(t, 1<<20)
-	RecordCodexResponsesChainSnapshot(upstreamBody, codexResponsesChainCompletedFor("resp_big"))
+	PrepareCodexResponsesChainSnapshotInputDoc(ojson.NewDoc(upstreamBody), "").Complete(codexResponsesChainCompletedFor("resp_big"))
 
 	if entry, ok := codexResponsesChainHotEntry("resp_big"); ok {
 		t.Fatalf("high-entropy snapshot admitted to the hot tier with %d bytes", len(entry.data))
@@ -141,6 +142,86 @@ func TestCodexResponsesChainHighEntropySnapshotStaysDiskOnly(t *testing.T) {
 	}
 	if entry, ok := codexResponsesChainHotEntry("resp_big"); ok {
 		t.Fatalf("disk hit promoted a %d byte record over the hot cap", len(entry.data))
+	}
+}
+
+func TestCodexResponsesChainDocInputLimit(t *testing.T) {
+	dir := resetCodexResponsesChainForTest(t)
+	// The opening '[' is already consumed. Only raw items count toward the cap.
+	const input = ` true , {"x": [0,"a"]} , -42 ]`
+	const size = len(`true{"x": [0,"a"]}-42`)
+	writer, err := newCodexResponsesChainSnapshotWriterFromInput(newDocJSONScanner(strings.NewReader(input)), int64(size))
+	if err != nil {
+		t.Fatalf("input exactly at cap: %v", err)
+	}
+	writer.abort()
+	if writer.rawBytes != size || writer.inputItems != 3 {
+		t.Fatalf("got %d raw bytes and %d items, want %d and 3", writer.rawBytes, writer.inputItems, size)
+	}
+
+	large := strings.Repeat("1", 8*docScannerBufSize)
+	for _, tc := range []struct {
+		name, input   string
+		limit         int64
+		wantEarlyStop bool
+	}{
+		{"one byte over", input, int64(size - 1), false},
+		{"exhausted before next item", `true,0]`, 4, false},
+		{"string", `"` + large + `"]`, 100, true},
+		{"nested string", `true,{"x":["` + large + `"]}]`, 100, true},
+		{"container", `[` + strings.Repeat("0,", 4*docScannerBufSize) + `0]]`, 100, true},
+		{"number", large + `]`, 100, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := strings.NewReader(tc.input)
+			w, errInput := newCodexResponsesChainSnapshotWriterFromInput(newDocJSONScanner(r), tc.limit)
+			if w != nil {
+				w.abort()
+				t.Fatal("oversized input produced a snapshot")
+			}
+			if !errors.Is(errInput, errDocScanValueTooLarge) {
+				t.Fatalf("expected input limit error, got %v", errInput)
+			}
+			if tc.wantEarlyStop && r.Len() == 0 {
+				t.Fatal("consumed the entire oversized item before stopping")
+			}
+			if files := codexResponsesChainDirEntries(t, dir, ".tmp"); len(files) != 0 {
+				t.Fatalf("temporary files left after abort: %v", files)
+			}
+		})
+	}
+}
+
+func TestCodexResponsesChainSnapshotInputDocParity(t *testing.T) {
+	resetCodexResponsesChainForTest(t)
+	doc := ojson.NewDocString(`{"model":"old","input":[{"text":"old"},true,null,-1.25e2]}`)
+	// Split an escaped quote and then a closing quote at scanner buffer boundaries.
+	if err := doc.Set("input.0.text", strings.Repeat("a", docScannerBufSize-1)+`"`+strings.Repeat("b", docScannerBufSize-2)+`\`); err != nil {
+		t.Fatal(err)
+	}
+	if err := doc.Set("model", "new"); err != nil {
+		t.Fatal(err)
+	}
+	got := PrepareCodexResponsesChainSnapshotInputDoc(doc, "")
+	defer got.Abort()
+	want := PrepareCodexResponsesChainSnapshotInput(doc.Bytes(), "")
+	defer want.Abort()
+	if got == nil || want == nil {
+		t.Fatal("expected both paths to prepare a snapshot")
+	}
+	if got.writer.rawBytes != want.writer.rawBytes || got.writer.inputItems != want.writer.inputItems {
+		t.Fatalf("Doc snapshot counts (%d, %d), want (%d, %d)", got.writer.rawBytes, got.writer.inputItems, want.writer.rawBytes, want.writer.inputItems)
+	}
+	decode := func(p *CodexResponsesChainPending) []byte {
+		t.Helper()
+		frame, err := codexResponsesChainZstdDecoder.DecodeAll(p.writer.hot, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	if !bytes.Equal(decode(got), decode(want)) {
+		t.Fatal("Doc input frame differs from the finalized byte snapshot")
 	}
 }
 

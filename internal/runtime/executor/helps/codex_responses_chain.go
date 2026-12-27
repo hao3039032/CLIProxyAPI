@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"errors"
@@ -261,6 +262,56 @@ func PrepareCodexResponsesChainSnapshotInput(upstreamBody []byte, replacesRespID
 	return &CodexResponsesChainPending{writer: writer, replacesRespID: strings.Clone(strings.TrimSpace(replacesRespID))}
 }
 
+// PrepareCodexResponsesChainSnapshotInputDoc compresses the finalized input
+// array of doc into a temp snapshot file and the hot-tier collector. The doc
+// is streamed so no serialized copy of the request body is materialized. It
+// returns nil when doc has no input array or the input exceeds the per-entry
+// cap.
+func PrepareCodexResponsesChainSnapshotInputDoc(doc *ojson.Doc, replacesRespID string) *CodexResponsesChainPending {
+	if doc == nil || doc.Len() == 0 {
+		return nil
+	}
+	var writer *codexResponsesChainSnapshotWriter
+	var tooLarge bool
+	errScan := withDocScanner(doc, func(s *docJSONScanner) error {
+		first, errFirst := s.skipSpace()
+		if errFirst != nil || first != '{' {
+			return errFirst
+		}
+		return s.scanObjectEntries(func(key string, truncated bool, valFirst byte) (bool, error) {
+			if truncated || key != "input" {
+				return false, s.skipValue(valFirst)
+			}
+			if valFirst != '[' {
+				return true, nil
+			}
+			w, errInput := newCodexResponsesChainSnapshotWriterFromInput(s, valFirst)
+			if errInput != nil {
+				if errors.Is(errInput, errCodexResponsesChainInputTooLarge) {
+					tooLarge = true
+					return true, nil
+				}
+				return true, errInput
+			}
+			writer = w
+			return true, nil
+		})
+	})
+	if errScan != nil {
+		if writer != nil {
+			writer.abort()
+		}
+		if !errors.Is(errScan, errCodexResponsesChainInputTooLarge) && !errors.Is(errScan, errDocScanInvalid) {
+			log.Warnf("codex responses chain: snapshot input scan failed: %v", errScan)
+		}
+		return nil
+	}
+	if writer == nil || tooLarge {
+		return nil
+	}
+	return &CodexResponsesChainPending{writer: writer, replacesRespID: strings.Clone(strings.TrimSpace(replacesRespID))}
+}
+
 // Complete records the finished turn from the native response.completed
 // payload (response.id and response.output); the payload is consumed
 // synchronously and not retained.
@@ -319,6 +370,103 @@ func startCodexResponsesChainSnapshotWriter(input codexResponsesChainItems) *cod
 		return nil
 	}
 	return writer
+}
+
+var errCodexResponsesChainInputTooLarge = errors.New("codex responses chain input exceeds cap")
+
+func newCodexResponsesChainSnapshotWriter() *codexResponsesChainSnapshotWriter {
+	writer := &codexResponsesChainSnapshotWriter{}
+	writer.file, writer.diskErr = createCodexResponsesChainTempFile()
+	if writer.file != nil {
+		writer.path = writer.file.Name()
+	}
+	return writer
+}
+
+// newCodexResponsesChainSnapshotWriterFromInput streams the input array from
+// the JSON scanner into the first compressed frame without materializing the
+// request body or its items.
+func newCodexResponsesChainSnapshotWriterFromInput(s *docJSONScanner, valFirst byte) (*codexResponsesChainSnapshotWriter, error) {
+	writer := newCodexResponsesChainSnapshotWriter()
+	if errInput := writer.writeInputStreaming(s, valFirst); errInput != nil {
+		writer.abort()
+		return nil, errInput
+	}
+	return writer, nil
+}
+
+func (w *codexResponsesChainSnapshotWriter) writeInputStreaming(s *docJSONScanner, valFirst byte) error {
+	encoder, errEncoder := codexResponsesChainAcquireEncoder()
+	if errEncoder != nil {
+		return errEncoder
+	}
+	encoder.Reset(w)
+	dst := bufio.NewWriterSize(encoder, 32<<10)
+	var writeErr error
+	var inputItems int
+	var rawBytes int64
+	if _, writeErr = dst.WriteString(`{"input":[`); writeErr == nil {
+		elemFirst, errSpace := s.skipSpace()
+		if errSpace != nil {
+			writeErr = errSpace
+		} else if elemFirst != ']' {
+			for {
+				if inputItems > 0 {
+					if errComma := dst.WriteByte(','); errComma != nil {
+						writeErr = errComma
+						break
+					}
+				}
+				n, errCopy := s.copyValue(elemFirst, dst)
+				if errCopy != nil {
+					writeErr = errCopy
+					break
+				}
+				if n > 0 {
+					inputItems++
+					rawBytes += n
+					if rawBytes > CodexResponsesChainCacheMaxBytesPerEntry {
+						writeErr = errCodexResponsesChainInputTooLarge
+						break
+					}
+				}
+				sep, errSpace := s.skipSpace()
+				if errSpace != nil {
+					writeErr = errSpace
+					break
+				}
+				if sep == ']' {
+					break
+				}
+				if sep != ',' {
+					writeErr = errDocScanInvalid
+					break
+				}
+				elemFirst, errSpace = s.skipSpace()
+				if errSpace != nil {
+					writeErr = errSpace
+					break
+				}
+			}
+		}
+	}
+	if writeErr == nil {
+		writeErr = dst.WriteByte(']')
+	}
+	if writeErr == nil {
+		writeErr = dst.Flush()
+	}
+	errClose := encoder.Close()
+	codexResponsesChainReleaseEncoder(encoder)
+	if writeErr != nil {
+		return writeErr
+	}
+	if errClose != nil {
+		return errClose
+	}
+	w.inputItems = inputItems
+	w.rawBytes = int(rawBytes)
+	return nil
 }
 
 // finishCodexResponsesChainSnapshot appends the output part, seals the record

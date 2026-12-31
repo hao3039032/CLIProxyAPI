@@ -240,7 +240,19 @@ or POST JSON fields. POST also accepts `redirect_url` containing the complete
 callback URL. If `provider` is omitted, it is inferred from the pending state;
 an explicit provider must match that state. Poll until the status is `ok` or
 `error`; `wait` means the login is still pending. Callback acceptance alone does
-not mean credential exchange and persistence have completed.
+not mean credential exchange and persistence have completed. For `codex`, `claude`,
+`antigravity`, and `devin` logins (as well as targeted re-logins), a completed
+`/oauth/status` response also reports the persisted credential `auth_id` along
+with `saved`, `adopted`, and recovery status fields.
+
+Go hosts can use [`sdk/auth.PrepareOAuthReauthorization`](../sdk/auth/oauth_reauthorization.go)
+to capture a target when starting a session. Keep the target on the server and
+call `target.Apply` with the completed login before saving it. The default
+`OAuthRequireSameAccount` policy requires a verifiable account and a complete
+grant. Standalone CPA explicitly selects `OAuthFileCompatibility` to preserve
+legacy filenames, plugin portals and same-domain Kimi recovery when no stable
+account ID is available. The host owns session authorization, storage and
+runtime adoption. See the [Go example](../sdk/auth/oauth_reauthorization_test.go).
 
 Import uses `POST /v8/management/oauth/import?provider=vertex`. The `provider`
 query parameter is required; Vertex is currently the supported import provider.
